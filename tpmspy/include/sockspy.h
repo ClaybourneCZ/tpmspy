@@ -9,11 +9,14 @@
 #include "socket.h"
 #include "strings.h"
 
+struct loaded_interceptor;
+
 struct options {
 	struct io log;
 
 	const char *swtpm_path;
 	const char *qemu_path;
+	const char *interceptor_path;
 
 	struct strings *sinks;
 };
@@ -32,6 +35,7 @@ struct context {
 	struct conntrack *conns;
 	struct ev_loop *loop;
 	const struct sinks *sinks;
+	const struct loaded_interceptor *interceptor;
 
 	char *buffer;
 	size_t buffer_size;

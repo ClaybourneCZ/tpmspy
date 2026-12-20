@@ -76,6 +76,7 @@
 #include "asserts.h"
 #include "conntrack.h"
 #include "defs.h"
+#include "interceptor_loader.h"
 #include "msg.h"
 #include "sinks.h"
 #include "socket.h"
@@ -338,12 +339,35 @@ err_close_other:
 }
 
 private
+void _socket_intercept_block(const struct context *ctx,
+		const struct socket_watcher *src, const struct socket_watcher *dst,
+		const unsigned char *data, size_t size)
+{
+	const int link_mask = SOCKET_LINK_QEMU | SOCKET_LINK_SWTPM;
+	const int src_link = src->sock.type & link_mask;
+	const int dst_link = dst->sock.type & link_mask;
+	enum interceptor_direction direction;
+	if (src_link == SOCKET_LINK_QEMU && dst_link == SOCKET_LINK_SWTPM)
+		direction = INTERCEPTOR_QEMU_TO_SWTPM;
+	else if (src_link == SOCKET_LINK_SWTPM && dst_link == SOCKET_LINK_QEMU)
+		direction = INTERCEPTOR_SWTPM_TO_QEMU;
+	else
+		return;
+
+	int status = interceptor_process_block(ctx->interceptor, direction, data, size);
+	if (status != 0) {
+		log(&ctx->options->log, "interceptor_process failed with status %d", status);
+	}
+}
+
+private
 ssize_t _socket_recv(struct context *ctx, struct socket_watcher *src, struct socket_watcher *dst)
 {
 	const struct io *log = &ctx->options->log;
 
 	struct timeval stamp;
-	char message[4096], control[256];
+	unsigned char message[4096];
+	char control[256];
 
 	struct iovec iov[] = {
 		{ .iov_base = message, .iov_len = sizeof(message) },
@@ -359,7 +383,14 @@ ssize_t _socket_recv(struct context *ctx, struct socket_watcher *src, struct soc
 	ssize_t total = 0;
 
 	ssize_t recv;
-	while ((recv = recvmsg(src->sock.fd, &msg, 0)) > 0) {
+	for (;;) {
+		/* Forwarding narrows iov_len and recvmsg() updates msg_controllen. */
+		iov[0].iov_len = sizeof(message);
+		msg.msg_controllen = sizeof(control);
+		recv = recvmsg(src->sock.fd, &msg, 0);
+		if (recv <= 0)
+			break;
+
 		if (gettimeofday(&stamp, NULL) == -1) {
 			warn("gettimeofday()");
 			memset(&stamp, 0, sizeof(stamp));
@@ -403,6 +434,10 @@ ssize_t _socket_recv(struct context *ctx, struct socket_watcher *src, struct soc
 			 * the descriptor and send it away. */
 			*(int *) CMSG_DATA(cmsg) = new_fd[1];
 		}
+
+		if (ctx->interceptor != nullptr && msg.msg_controllen == 0
+				&& (msg.msg_flags & MSG_CTRUNC) == 0)
+			_socket_intercept_block(ctx, src, dst, message, (size_t) recv);
 
 		msg.msg_iov[0].iov_len = recv;
 		if (sendmsg(dst->sock.fd, &msg, MSG_NOSIGNAL) == -1)
@@ -667,44 +702,69 @@ bool setup_signal(struct ev_loop *loop, struct ev_signal *watcher, int signum, s
 
 private
 bool run_relay(const struct options *options, const struct socket *sock_qemu_srv,
-		const struct sinks *sinks)
+		const struct sinks *sinks, const struct loaded_interceptor *interceptor)
 {
 	struct ev_loop *loop = ev_loop_new(EVFLAG_AUTO | EVFLAG_SIGNALFD);
+	if (loop == nullptr) {
+		warnx("Cannot create relay event loop");
+		return false;
+	}
 
 	struct context ctx = {
 		.loop = loop,
 		.sinks = sinks,
+		.interceptor = interceptor,
 		.options = options,
 	};
+	bool success = false;
 
-	if (!conntrack_init(&ctx.conns))
-		err(EXIT_FAILURE, "Cannot set up connection tracking");
+	if (!conntrack_init(&ctx.conns)) {
+		warn("Cannot set up connection tracking");
+		goto destroy_loop;
+	}
 
-	const struct socket_watcher *sd_qemu_srv;
-	if ((sd_qemu_srv = context_add_socket(&ctx, sock_qemu_srv)) == nullptr)
-		err(EXIT_FAILURE, "Cannot add QEMU server socket");
+	struct socket_watcher *sd_qemu_srv = context_add_socket(&ctx, sock_qemu_srv);
+	if (sd_qemu_srv == nullptr) {
+		warn("Cannot add QEMU server socket");
+		goto cleanup_context;
+	}
 
-	if (!socket_watcher_io_start(sd_qemu_srv, &handle_qemu_connect))
-		err(EXIT_FAILURE, "Cannot add QEMU event watcher to the loop");
+	if (!socket_watcher_io_start(sd_qemu_srv, &handle_qemu_connect)) {
+		warn("Cannot add QEMU event watcher to the loop");
+		goto cleanup_context;
+	}
 
+	ev_signal w_term = {};
 	if (!setup_signal(loop, &ctx.w_int, SIGINT, &stop_cb))
 		warn("Failed to setup SIGINT handler");
-	if (!setup_signal(loop, &ctx.w_int, SIGTERM, &stop_cb))
+	if (!setup_signal(loop, &w_term, SIGTERM, &stop_cb))
 		warn("Failed to setup SIGTERM handler");
 
 	ev_run(loop, 0);
+	success = true;
 
-	conntrack_destroy(&ctx.conns);
+	ev_signal_stop(loop, &w_term);
+	ev_signal_stop(loop, &ctx.w_int);
+
+cleanup_context:
+	for (struct socket_watcher *sw = ctx.socks; sw != nullptr; sw = sw->_next)
+		socket_watcher_io_stop(sw);
 	context_cleanup(&ctx);
+	conntrack_destroy(&ctx.conns);
 
-	return true;
+destroy_loop:
+	ev_loop_destroy(loop);
+	return success;
 }
+
+enum { OPT_INTERCEPTOR = 256 };
 
 const char SHORT_OPTS[] = "hL:D:o:";
 const struct option LONG_OPTS[] = {
 	{ "help", no_argument, nullptr, 'h' },
 	{ "log-file", required_argument, nullptr, 'L' },
 	{ "sink", required_argument, nullptr, 'o' },
+	{ "interceptor", required_argument, nullptr, OPT_INTERCEPTOR },
 
 	{ },
 };
@@ -713,7 +773,8 @@ private
 void usage(FILE *stream)
 {
 	extern const char *__progname;
-	fprintf(stream, "usage: %s [-L|--log-file=FILE] [-o|--sink=MODULE[,ARGS...]] SOCK_SWTPM SOCK_QEMU\n", __progname);
+	fprintf(stream, "usage: %s [-L|--log-file=FILE] [-o|--sink=MODULE[,ARGS...]] "
+		"[--interceptor=PATH] SOCK_SWTPM SOCK_QEMU\n", __progname);
 }
 
 private
@@ -735,6 +796,10 @@ void options_process(struct options *options, int *argc, char **argv)
 		case 'o':
 			if (!strings_add(&options->sinks, optarg))
 				err(EXIT_FAILURE, "strings_add(sinks, \"%s\")", optarg);
+			break;
+
+		case OPT_INTERCEPTOR:
+			options->interceptor_path = optarg;
 			break;
 
 		default:
@@ -781,22 +846,31 @@ int main(int argc, char *argv[])
 	if (sinks == nullptr)
 		goto leave;
 
+	struct loaded_interceptor *interceptor = nullptr;
+	if (options.interceptor_path != nullptr) {
+		interceptor = interceptor_load(options.interceptor_path);
+		if (interceptor == nullptr)
+			goto close_sinks;
+		log(&options.log, "Loaded interceptor: %s", options.interceptor_path);
+	}
+
 	struct socket sock_qemu_srv = {};
 
 	if (!socket_server(options.qemu_path, &sock_qemu_srv)) {
 		warn("%s: Cannot start server", argv[2]);
-		goto close_sinks;
+		goto close_interceptor;
 	}
 
 	sock_qemu_srv.type |= SOCKET_LINK_QEMU;
 
-	if (!run_relay(&options, &sock_qemu_srv, sinks)) {
-		goto close_sock_qemu;
-	}
+	if (run_relay(&options, &sock_qemu_srv, sinks, interceptor))
+		status = EXIT_SUCCESS;
 
-close_sock_qemu:
 	if (!socket_close(&sock_qemu_srv))
 		warn("%s", sock_qemu_srv.source.path);
+
+close_interceptor:
+	interceptor_unload(interceptor);
 
 close_sinks:
 	sinks_free(&sinks);

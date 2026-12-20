@@ -1,5 +1,6 @@
 tpmspy_bin_src = files(
     'conntrack.c',
+    'interceptor_loader.c',
     'sinks.c',
     'sockspy.c',
 )
