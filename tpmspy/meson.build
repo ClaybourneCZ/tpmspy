@@ -23,6 +23,7 @@ tpmspy_mods = []
 subdir('lib')
 subdir('capture')
 subdir('dump')
+subdir('interceptor')
 subdir('src')
 subdir('swtpm')
 subdir('sws')
